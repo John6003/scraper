@@ -30,6 +30,10 @@ from html import unescape
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
+# Isolated Supabase tables so BetExplorer data never mixes with Odds API tables.
+BX_MATCH_TABLE = os.getenv("BX_MATCH_TABLE", "betexplorer_match_registry")
+BX_ODDS_TABLE = os.getenv("BX_ODDS_TABLE", "betexplorer_odds_snapshots")
+
 HDR = {
     "User-Agent": (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -176,7 +180,7 @@ def build_existing_index(db, days_back=2, days_fwd=5):
     lo = (now - timedelta(days=days_back)).isoformat()
     hi = (now + timedelta(days=days_fwd)).isoformat()
     res = (
-        db.table("match_registry")
+        db.table(BX_MATCH_TABLE)
         .select("api_event_id, commence_time, home_player, away_player")
         .gte("commence_time", lo)
         .lte("commence_time", hi)
@@ -228,7 +232,7 @@ def load_recent_bx_quotes(db, match_ids):
     for i in range(0, len(match_ids), chunk):
         sub = match_ids[i:i + chunk]
         res = (
-            db.table("odds_snapshots")
+            db.table(BX_ODDS_TABLE)
             .select("match_id, bookmaker, home_price, away_price, scraped_at")
             .in_("match_id", sub)
             .in_("bookmaker", ["betexplorer_avg", "betexplorer_max"])
@@ -338,7 +342,7 @@ def run(days_ahead=3, write_db=False, sleep_s=2.0):
     from supabase import create_client
     db = create_client(supabase_url, supabase_key)
     existing_lut = build_existing_index(db)
-    logger.info(f"Loaded {len(existing_lut):,} existing match_registry entries for cross-source dedup.")
+    logger.info(f"Loaded {len(existing_lut):,} existing {BX_MATCH_TABLE} entries for dedup.")
 
     resolved = []
     n_dedup = 0
@@ -347,9 +351,9 @@ def run(days_ahead=3, write_db=False, sleep_s=2.0):
         if target_id != r["match_id"]:
             n_dedup += 1
         resolved.append((r, target_id, swapped))
-    logger.info(f"Cross-source matched {n_dedup:,} BetExplorer rows to existing match_registry IDs.")
+    logger.info(f"Matched {n_dedup:,} BetExplorer rows to existing {BX_MATCH_TABLE} IDs.")
 
-    # Upsert only NEW (non-deduplicated) bx_* matches into match_registry
+    # Upsert only NEW (non-deduplicated) bx_* matches into BX_MATCH_TABLE
     new_reg = {}
     for r, target_id, _swapped in resolved:
         if target_id == r["match_id"]:
@@ -363,7 +367,7 @@ def run(days_ahead=3, write_db=False, sleep_s=2.0):
     if new_reg:
         reg_list = list(new_reg.values())
         for i in range(0, len(reg_list), 200):
-            db.table("match_registry").upsert(reg_list[i:i + 200], on_conflict="api_event_id").execute()
+            db.table(BX_MATCH_TABLE).upsert(reg_list[i:i + 200], on_conflict="api_event_id").execute()
 
     # Load latest quotes for change-aware throttling
     target_ids = sorted({tid for _r, tid, _s in resolved})
@@ -394,11 +398,11 @@ def run(days_ahead=3, write_db=False, sleep_s=2.0):
 
     if odds_batch:
         for i in range(0, len(odds_batch), 250):
-            db.table("odds_snapshots").insert(odds_batch[i:i + 250]).execute()
+            db.table(BX_ODDS_TABLE).insert(odds_batch[i:i + 250]).execute()
 
     logger.info(
-        f"Supabase write complete: upserted {len(new_reg):,} new match_registry rows, "
-        f"inserted {len(odds_batch):,} new/changed H2H snapshots (avg+max)."
+        f"Supabase write complete: upserted {len(new_reg):,} new {BX_MATCH_TABLE} rows, "
+        f"inserted {len(odds_batch):,} new/changed H2H snapshots into {BX_ODDS_TABLE} (avg+max)."
     )
     return rows
 
