@@ -53,19 +53,34 @@ def fetch_html(url, timeout=15, max_retries=3):
             raise
 
 
-def norm_surname_key(name):
-    """Extract normalized surname token(s) to match 'Dhamne M.' <-> 'Manas Dhamne'."""
+def norm_player_key(name):
+    """Return (surname, first_initial) to match 'Dhamne M.' <-> 'Manas Dhamne' safely."""
     if not name or not isinstance(name, str):
-        return ""
-    s = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+        return "", ""
+    raw = name.strip()
+    s = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
     s = re.sub(r"[^a-z\s-]", " ", s.lower())
-    # Drop single-letter initials
-    toks = [t for t in s.split() if len(t) > 1]
+    toks = [t for t in s.split() if t]
     if not toks:
-        return ""
-    # For BetExplorer abbreviated format ("Dhamne M."), surname is usually first token
-    # For Odds API full format ("Manas Dhamne"), surname is usually last token
-    return toks[0] if name.strip().endswith(".") else toks[-1]
+        return "", ""
+    long_toks = [t for t in toks if len(t) > 1]
+    if not long_toks:
+        return toks[0], ""
+    if raw.endswith("."):
+        # Abbreviated BetExplorer format: "Dhamne M." -> surname first, initial after
+        surname = long_toks[0]
+        rest = [t for t in toks if t != surname]
+        first_init = rest[0][0] if rest else ""
+    else:
+        # Full Odds API format: "Manas Dhamne" -> surname last, first name first
+        surname = long_toks[-1]
+        rest = [t for t in toks if t != surname]
+        first_init = rest[0][0] if rest else ""
+    return surname, first_init
+
+
+def norm_surname_key(name):
+    return norm_player_key(name)[0]
 
 
 def valid_pair(hp, ap, min_ovr=0.98, max_ovr=1.25):
@@ -78,7 +93,11 @@ def valid_pair(hp, ap, min_ovr=0.98, max_ovr=1.25):
 
 
 def parse_match_rows(html, feed_key):
-    """Extract upcoming matches and decimal H2H avg + max odds from BetExplorer HTML."""
+    """Extract upcoming matches and decimal H2H avg + max odds from BetExplorer HTML.
+
+    Note: BetExplorer's `data-dt` attribute is server-rendered UTC/CET depending on runner IP;
+    minor ±1h drift only shifts Alpha-Zone window boundaries and never corrupts prices.
+    """
     now_iso = datetime.now(timezone.utc).isoformat()
     matches = []
 
@@ -152,7 +171,7 @@ def parse_match_rows(html, feed_key):
 
 
 def build_existing_index(db, days_back=2, days_fwd=5):
-    """Build (date_str, sorted(surname_a, surname_b)) -> (api_event_id, home_surname) lookup."""
+    """Build (date_str, sorted((sur_a, init_a), (sur_b, init_b))) -> (api_event_id, home_key) lookup."""
     now = datetime.now(timezone.utc)
     lo = (now - timedelta(days=days_back)).isoformat()
     hi = (now + timedelta(days=days_fwd)).isoformat()
@@ -167,36 +186,35 @@ def build_existing_index(db, days_back=2, days_fwd=5):
     for row in (res.data or []):
         eid = str(row.get("api_event_id") or "")
         ct = str(row.get("commence_time") or "")[:10]
-        hs = norm_surname_key(row.get("home_player") or "")
-        as_ = norm_surname_key(row.get("away_player") or "")
-        if not (eid and ct and hs and as_):
+        hk = norm_player_key(row.get("home_player") or "")
+        ak = norm_player_key(row.get("away_player") or "")
+        if not (eid and ct and hk[0] and ak[0]):
             continue
-        pair = tuple(sorted([hs, as_]))
+        pair = tuple(sorted([hk, ak]))
         # Prefer existing non-bx (The Odds API) event_id when both exist
         prev = lut.get((ct, pair))
         if prev is None or (prev[0].startswith("bx_") and not eid.startswith("bx_")):
-            lut[(ct, pair)] = (eid, hs)
+            lut[(ct, pair)] = (eid, hk)
     return lut
 
 
 def resolve_match_id(row, lut):
     """Reuse existing match_registry api_event_id when same match exists (±1d), returning (id, swapped)."""
-    hs_bx = norm_surname_key(row["home_player"])
-    as_bx = norm_surname_key(row["away_player"])
-    if not (hs_bx and as_bx):
+    hk_bx = norm_player_key(row["home_player"])
+    ak_bx = norm_player_key(row["away_player"])
+    if not (hk_bx[0] and ak_bx[0]):
         return row["match_id"], False
-    # Skip doubles pair collision heuristics (slashes indicate doubles)
     if "/" in row["home_player"] or "/" in row["away_player"]:
         return row["match_id"], False
 
-    pair = tuple(sorted([hs_bx, as_bx]))
+    pair = tuple(sorted([hk_bx, ak_bx]))
     base_d = datetime.fromisoformat(row["commence_time"].replace("Z", "+00:00")).date()
     for off in (0, -1, 1):
         dk = (base_d + timedelta(days=off)).isoformat()
         hit = lut.get((dk, pair))
         if hit is not None:
-            eid, hs_db = hit
-            swapped = (hs_bx != hs_db) and (as_bx == hs_db)
+            eid, hk_db = hit
+            swapped = (hk_bx != hk_db) and (ak_bx == hk_db)
             return eid, swapped
     return row["match_id"], False
 
@@ -262,6 +280,7 @@ def run(days_ahead=3, write_db=False, sleep_s=2.0):
     now_dt = datetime.now(timezone.utc)
     today = now_dt.date()
     all_rows = []
+    n_fetch_ok = 0
 
     # Day 0..days_ahead using BetExplorer's verified ?year=YYYY&month=MM&day=DD endpoint
     for off in range(0, days_ahead + 1):
@@ -273,6 +292,7 @@ def run(days_ahead=3, write_db=False, sleep_s=2.0):
         feed_key = f"betexplorer_next_{d.isoformat()}"
         try:
             html = fetch_html(url)
+            n_fetch_ok += 1
             parsed = parse_match_rows(html, feed_key)
             n_avg = sum(1 for r in parsed if r["home_avg"] is not None)
             n_max = sum(1 for r in parsed if r["home_max"] is not None)
@@ -284,6 +304,9 @@ def run(days_ahead=3, write_db=False, sleep_s=2.0):
         except Exception as e:
             logger.warning(f"[{feed_key}] Failed: {e}")
         time.sleep(sleep_s)
+
+    if n_fetch_ok == 0:
+        raise RuntimeError("All BetExplorer day fetches failed (likely HTTP 429 / IP block).")
 
     # Deduplicate across days by bx match_id (keep row with odds)
     uniq = {}

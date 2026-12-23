@@ -43,14 +43,14 @@ def run_archive():
         
     print(f"Size threshold exceeded! Archiving older data...")
     
-    print("Fetching oldest 500,000 completed records...")
+    print("Fetching oldest 100,000 completed records (safe under Telegram 50MB limit)...")
     cursor.execute("""
         SELECT os.* 
         FROM odds_snapshots os
         JOIN match_registry mr ON os.match_id = mr.api_event_id
         WHERE mr.winner_name IS NOT NULL
         ORDER BY os.scraped_at ASC 
-        LIMIT 500000;
+        LIMIT 100000;
     """)
     rows = cursor.fetchall()
     
@@ -74,7 +74,10 @@ def run_archive():
     try:
         with zipfile.ZipFile(zip_filename, 'w', zipfile.ZIP_DEFLATED) as zipf:
             zipf.write(csv_filename, arcname=csv_filename)
-        print("Compression complete!")
+        zip_mb = os.path.getsize(zip_filename) / (1024 * 1024)
+        print(f"Compression complete! ZIP size: {zip_mb:.2f} MB")
+        if zip_mb >= 45.0:
+            print(f"WARNING: ZIP size {zip_mb:.2f} MB is near Telegram 50MB Bot API limit.")
     except Exception as e:
         print(f"Compression failed: {e}")
         # Cleanup and abort to prevent data loss

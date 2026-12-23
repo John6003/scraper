@@ -30,19 +30,50 @@ class LiveFlashscoreSync:
 
     def robust_match_names(self, name1, name2):
         import unicodedata
-        def get_tokens(n):
+        import re
+
+        def clean_parts(n):
             n = unicodedata.normalize('NFKD', str(n)).encode('ascii', 'ignore').decode('ascii')
-            n = n.replace('.', '').replace(',', '').replace('-', ' ').lower().strip()
-            return [p for p in n.split(' ') if len(p) > 1]
-        
-        t1 = set(get_tokens(name1))
-        t2 = set(get_tokens(name2))
-        
-        if not t1 or not t2: return False
-        common = t1.intersection(t2)
-        if common and any(len(c) > 2 for c in common):
-            return True
-        return False
+            n = n.replace('.', ' ').replace(',', ' ').replace('-', ' ').lower().strip()
+            return [p for p in re.split(r'\s+', n) if p]
+
+        s1 = str(name1 or '')
+        s2 = str(name2 or '')
+        # Doubles: match both players' primary surnames
+        if ('/' in s1) != ('/' in s2):
+            return False
+        if '/' in s1 and '/' in s2:
+            p1a, p1b = [clean_parts(x) for x in s1.split('/', 1)]
+            p2a, p2b = [clean_parts(x) for x in s2.split('/', 1)]
+            def long_toks(toks): return {t for t in toks if len(t) > 2}
+            la1, lb1, la2, lb2 = long_toks(p1a), long_toks(p1b), long_toks(p2a), long_toks(p2b)
+            return bool(((la1 & la2) and (lb1 & lb2)) or ((la1 & lb2) and (lb1 & la2)))
+
+        t1 = clean_parts(s1)
+        t2 = clean_parts(s2)
+        if not t1 or not t2:
+            return False
+
+        long1 = {t for t in t1 if len(t) > 2}
+        long2 = {t for t in t2 if len(t) > 2}
+        common = long1.intersection(long2)
+        if not common:
+            return False
+
+        # Determine first initial from the non-matching token(s)
+        def first_initial(toks, shared):
+            rem = [t for t in toks if t not in shared]
+            if rem:
+                return rem[0][0]
+            return None
+
+        i1 = first_initial(t1, common)
+        i2 = first_initial(t2, common)
+        # If both names expose a first name/initial, require them to agree
+        # (prevents "Maria Garcia" matching "Caroline Garcia" or "Alex Smith" matching "John Smith")
+        if i1 is not None and i2 is not None:
+            return i1 == i2
+        return True
 
     def fetch_flashscore_day(self, days_ago):
         """Fetches the global tennis overview feed for a specific day offset."""
