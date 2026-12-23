@@ -75,12 +75,19 @@ class TennisAlphaScraper:
         return tennis_keys
 
     def process_odds_data(self, sport_key, match_id):
-        """Fetches H2H odds and Betfair Liquidity (Cost: 1 Credit) and saves to DB."""
+        """Fetches H2H + derivative odds (spreads/totals) and Betfair Liquidity and saves to DB.
+
+        Encodes spread/total lines inside `market_type` so no Supabase schema migration is needed:
+          - h2h:           home_price = home_team, away_price = away_team
+          - spreads:{pt}:  home_price = home_team (at handicap pt), away_price = away_team (at -pt)
+          - totals:{pt}:   home_price = Over, away_price = Under
+        """
+        markets_cfg = os.getenv('ODDS_MARKETS', 'h2h,spreads,totals')
         url = f"{self.base_url}/{sport_key}/odds"
         params = {
             'eventIds': match_id, # Target specific match to save bandwidth
             'regions': 'eu',
-            'markets': 'h2h',
+            'markets': markets_cfg,
             'oddsFormat': 'decimal',
             'includeBetLimits': 'true'
         }
@@ -94,57 +101,101 @@ class TennisAlphaScraper:
         home_name = (match.get('home_team') or '').strip().lower()
         away_name = (match.get('away_team') or '').strip().lower()
 
+        def _valid_pair(hp, ap, bk, mkt_lbl):
+            if hp is None or ap is None or hp <= 1.01 or ap <= 1.01:
+                return False
+            overround = (1.0 / hp) + (1.0 / ap)
+            if not (0.98 <= overround <= 1.20):
+                logger.warning(
+                    f"Skipping bogus {mkt_lbl} quote from {bk} for {match_id}: "
+                    f"hp={hp}, ap={ap}, overround={overround:.3f}"
+                )
+                return False
+            return True
+
         for bookmaker in match.get('bookmakers', []):
-            snapshot = {
-                'match_id': match['id'],
-                'scraped_at': now,
-                'bookmaker': bookmaker['key'],
-                'market_type': 'h2h',
-                'last_update': bookmaker['last_update']
-            }
-            valid_h2h = False
+            bk_key = bookmaker['key']
+            last_upd = bookmaker['last_update']
 
             for market in bookmaker.get('markets', []):
-                if market['key'] == 'h2h':
-                    outcomes = market.get('outcomes', [])
-                    by_name = {
-                        (o.get('name') or '').strip().lower(): o
-                        for o in outcomes
-                    }
+                mkey = market.get('key')
+                outcomes = market.get('outcomes', [])
+                if not outcomes:
+                    continue
+
+                if mkey == 'h2h':
+                    by_name = {(o.get('name') or '').strip().lower(): o for o in outcomes}
                     h_out = by_name.get(home_name)
                     a_out = by_name.get(away_name)
                     if not (h_out and a_out):
                         logger.warning(
-                            f"Skipping {bookmaker['key']} for {match_id}: outcome names "
+                            f"Skipping {bk_key} h2h for {match_id}: outcome names "
                             f"{list(by_name.keys())} do not match ({home_name!r}, {away_name!r})"
                         )
                         continue
-
-                    hp = h_out.get('price')
-                    ap = a_out.get('price')
-                    if hp is None or ap is None or hp <= 1.01 or ap <= 1.01:
+                    hp, ap = h_out.get('price'), a_out.get('price')
+                    if not _valid_pair(hp, ap, bk_key, 'h2h'):
                         continue
-                    overround = (1.0 / hp) + (1.0 / ap)
-                    if not (0.98 <= overround <= 1.20):
-                        logger.warning(
-                            f"Skipping bogus quote from {bookmaker['key']} for {match_id}: "
-                            f"hp={hp}, ap={ap}, overround={overround:.3f}"
-                        )
+                    snapshots.append({
+                        'match_id': match['id'],
+                        'scraped_at': now,
+                        'bookmaker': bk_key,
+                        'market_type': 'h2h',
+                        'home_price': hp,
+                        'away_price': ap,
+                        'home_liquidity': h_out.get('bet_limit'),
+                        'away_liquidity': a_out.get('bet_limit'),
+                        'last_update': last_upd,
+                    })
+
+                elif mkey == 'spreads':
+                    by_name = {(o.get('name') or '').strip().lower(): o for o in outcomes}
+                    h_out = by_name.get(home_name)
+                    a_out = by_name.get(away_name)
+                    if not (h_out and a_out):
                         continue
+                    pt = h_out.get('point')
+                    hp, ap = h_out.get('price'), a_out.get('price')
+                    if pt is None or not _valid_pair(hp, ap, bk_key, f'spreads:{pt}'):
+                        continue
+                    snapshots.append({
+                        'match_id': match['id'],
+                        'scraped_at': now,
+                        'bookmaker': bk_key,
+                        'market_type': f'spreads:{float(pt):+g}',
+                        'home_price': hp,
+                        'away_price': ap,
+                        'home_liquidity': h_out.get('bet_limit'),
+                        'away_liquidity': a_out.get('bet_limit'),
+                        'last_update': last_upd,
+                    })
 
-                    snapshot['home_price'] = hp
-                    snapshot['away_price'] = ap
-                    snapshot['home_liquidity'] = h_out.get('bet_limit')
-                    snapshot['away_liquidity'] = a_out.get('bet_limit')
-                    valid_h2h = True
-
-            if valid_h2h:
-                snapshots.append(snapshot)
+                elif mkey == 'totals':
+                    by_name = {(o.get('name') or '').strip().lower(): o for o in outcomes}
+                    ov_out = by_name.get('over')
+                    un_out = by_name.get('under')
+                    if not (ov_out and un_out):
+                        continue
+                    pt = ov_out.get('point')
+                    hp, ap = ov_out.get('price'), un_out.get('price')
+                    if pt is None or not _valid_pair(hp, ap, bk_key, f'totals:{pt}'):
+                        continue
+                    snapshots.append({
+                        'match_id': match['id'],
+                        'scraped_at': now,
+                        'bookmaker': bk_key,
+                        'market_type': f'totals:{float(pt):g}',
+                        'home_price': hp,
+                        'away_price': ap,
+                        'home_liquidity': ov_out.get('bet_limit'),
+                        'away_liquidity': un_out.get('bet_limit'),
+                        'last_update': last_upd,
+                    })
 
         if snapshots:
             # Insert into Supabase
             self.db.table('odds_snapshots').insert(snapshots).execute()
-            logger.info(f"Saved {len(snapshots)} bookmaker snapshots for match {match_id}")
+            logger.info(f"Saved {len(snapshots)} market snapshots ({markets_cfg}) for match {match_id}")
 
     def run_alpha_pipeline(self):
         """Main execution flow implementing the Alpha-Zone Logic."""
