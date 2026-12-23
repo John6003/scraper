@@ -224,21 +224,37 @@ def load_recent_bx_quotes(db, match_ids):
     return latest
 
 
-def should_insert_quote(latest_map, match_id, bk, hp, ap, now_dt, min_refresh_h=4.0):
+def should_poll_alpha_zone(latest_map, match_id, bk, commence_iso, now_dt):
+    """Exact timing parity with gh_scraper.py Alpha-Zone logic:
+      - Newly seen match (no prior snapshot for bk) -> ALWAYS capture Opening Line.
+      - hours_until_start < 0                       -> Skip (match started/finished).
+      - 0 <= hours_until_start <= 2                 -> Poll every ~30m (>= 1700s).
+      - 2 < hours_until_start <= 12                 -> Poll every ~5h (> 18000s).
+      - hours_until_start > 12                      -> Opening line already captured; skip.
+    """
     prev = latest_map.get((match_id, bk))
     if prev is None:
         return True
-    p_hp, p_ap, p_ts = prev
-    if p_hp is None or p_ap is None:
-        return True
-    if abs(float(hp) - float(p_hp)) >= 0.01 or abs(float(ap) - float(p_ap)) >= 0.01:
-        return True
+    _p_hp, _p_ap, p_ts = prev
+    try:
+        comm_dt = datetime.fromisoformat(str(commence_iso).replace("Z", "+00:00"))
+        hours_until_start = (comm_dt - now_dt).total_seconds() / 3600.0
+    except Exception:
+        return False
+
+    if hours_until_start < 0:
+        return False
+
     try:
         prev_dt = datetime.fromisoformat(str(p_ts).replace("Z", "+00:00"))
-        if (now_dt - prev_dt).total_seconds() >= min_refresh_h * 3600.0:
-            return True
+        elapsed_s = (now_dt - prev_dt).total_seconds()
     except Exception:
         return True
+
+    if hours_until_start <= 2.0:
+        return elapsed_s >= 1700.0
+    if hours_until_start <= 12.0:
+        return elapsed_s > 18000.0
     return False
 
 
@@ -339,7 +355,7 @@ def run(days_ahead=3, write_db=False, sleep_s=2.0):
             if h_val is None or a_val is None:
                 continue
             hp, ap = (a_val, h_val) if swapped else (h_val, a_val)
-            if not should_insert_quote(latest_map, target_id, bk, hp, ap, now_dt):
+            if not should_poll_alpha_zone(latest_map, target_id, bk, r["commence_time"], now_dt):
                 continue
             odds_batch.append({
                 "match_id": target_id,
