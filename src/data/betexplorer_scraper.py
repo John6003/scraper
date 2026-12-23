@@ -33,8 +33,11 @@ HDR = {
 
 FEEDS = {
     "betexplorer_next": "https://www.betexplorer.com/next/tennis/",
+    "betexplorer_atp": "https://www.betexplorer.com/tennis/atp-singles/",
     "betexplorer_wta": "https://www.betexplorer.com/tennis/wta-singles/",
+    "betexplorer_chall_m": "https://www.betexplorer.com/tennis/challenger-men-singles/",
     "betexplorer_chall_w": "https://www.betexplorer.com/tennis/challenger-women-singles/",
+    "betexplorer_itf_m": "https://www.betexplorer.com/tennis/itf-men-singles/",
     "betexplorer_itf_w": "https://www.betexplorer.com/tennis/itf-women-singles/",
 }
 
