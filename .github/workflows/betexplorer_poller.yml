@@ -1,0 +1,32 @@
+name: BetExplorer Multi-Tour Odds Poller
+
+on:
+  schedule:
+    # Runs every 30 minutes (0 Odds API credits used)
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+jobs:
+  scrape-betexplorer:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Install Dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Run BetExplorer Multi-Tour Scraper
+      env:
+        SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+        SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+      run: |
+        python src/data/betexplorer_scraper.py --days-ahead 3 --write-db

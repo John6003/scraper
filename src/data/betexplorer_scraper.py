@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
 """
-Zero-credit BetExplorer tennis odds scraper for:
-  - WTA Singles
-  - WTA Challenger 125 Women Singles
-  - ITF Women Singles
-  - Upcoming/Next Tennis Matches
+Zero-credit BetExplorer multi-tour tennis odds scraper for:
+  - ATP Singles & Doubles
+  - WTA Singles & Doubles
+  - ATP/WTA Challenger Singles & Doubles
+  - ITF Men & Women Singles & Doubles
 
-Runs completely independently of gh_scraper.py (uses 0 Odds API credits).
-Supports:
-  --dry-run   : Parse live pages and print summary without touching Supabase.
-  --write-db  : Upsert discovered matches and H2H odds snapshots into Supabase.
+Key features:
+  - Scans today + next N days (default: 4 days: +0..+3) to capture true opening lines.
+  - Parses exact match_id, commence_time (data-dt), home/away names, Market Avg
+    (`data-odd`), and Market Max (`data-odd-max`) with overround ∈ [0.98, 1.25] checks.
+  - Saves BOTH `betexplorer_avg` and `betexplorer_max` into Supabase `odds_snapshots`.
+  - Cross-source deduplication against existing Supabase `match_registry` rows
+    (matches normalized surname pair + ±1 day tolerance, reusing the existing
+    `api_event_id` and automatically aligning home/away price orientation!).
+  - Change-aware throttling: avoids writing identical unchanged quotes on every poll.
+  - Uses 0 Odds API credits and runs independently of `gh_scraper.py`.
 """
 import argparse
 import logging
 import os
 import re
 import time
+import unicodedata
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import unescape
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -31,29 +38,50 @@ HDR = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-FEEDS = {
-    "betexplorer_next": "https://www.betexplorer.com/next/tennis/",
-    "betexplorer_atp": "https://www.betexplorer.com/tennis/atp-singles/",
-    "betexplorer_wta": "https://www.betexplorer.com/tennis/wta-singles/",
-    "betexplorer_chall_m": "https://www.betexplorer.com/tennis/challenger-men-singles/",
-    "betexplorer_chall_w": "https://www.betexplorer.com/tennis/challenger-women-singles/",
-    "betexplorer_itf_m": "https://www.betexplorer.com/tennis/itf-men-singles/",
-    "betexplorer_itf_w": "https://www.betexplorer.com/tennis/itf-women-singles/",
-}
 
-
-def fetch_html(url, timeout=15):
+def fetch_html(url, timeout=15, max_retries=3):
+    import urllib.error
     req = urllib.request.Request(url, headers=HDR)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+    for attempt in range(max_retries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                time.sleep(3.0 * (attempt + 1))
+                continue
+            raise
+
+
+def norm_surname_key(name):
+    """Extract normalized surname token(s) to match 'Dhamne M.' <-> 'Manas Dhamne'."""
+    if not name or not isinstance(name, str):
+        return ""
+    s = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    s = re.sub(r"[^a-z\s-]", " ", s.lower())
+    # Drop single-letter initials
+    toks = [t for t in s.split() if len(t) > 1]
+    if not toks:
+        return ""
+    # For BetExplorer abbreviated format ("Dhamne M."), surname is usually first token
+    # For Odds API full format ("Manas Dhamne"), surname is usually last token
+    return toks[0] if name.strip().endswith(".") else toks[-1]
+
+
+def valid_pair(hp, ap, min_ovr=0.98, max_ovr=1.25):
+    if hp is None or ap is None:
+        return False
+    if hp <= 1.01 or ap <= 1.01:
+        return False
+    ovr = (1.0 / hp) + (1.0 / ap)
+    return min_ovr <= ovr <= max_ovr
 
 
 def parse_match_rows(html, feed_key):
-    """Extract upcoming/listed matches and decimal H2H avg + max odds from BetExplorer HTML."""
+    """Extract upcoming matches and decimal H2H avg + max odds from BetExplorer HTML."""
     now_iso = datetime.now(timezone.utc).isoformat()
     matches = []
 
-    row_pat = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S | re.I)
     link_pat = re.compile(
         r'href="(/tennis/([^"/]+)/([^"/]+)/([^"/]+)/([A-Za-z0-9]+)/)"[^>]*class="[^"]*table-main__teamsLink[^"]*"',
         re.S | re.I,
@@ -65,12 +93,12 @@ def parse_match_rows(html, feed_key):
     dt_pat = re.compile(r'data-dt="(\d+),(\d+),(\d+),(\d+),(\d+)"')
 
     seen_ids = set()
-    for row_tag_and_body in re.finditer(r"<tr([^>]*)>(.*?)</tr>", html, re.S | re.I):
-        attrs, row_html = row_tag_and_body.groups()
+    for row_match in re.finditer(r"<tr([^>]*)>(.*?)</tr>", html, re.S | re.I):
+        attrs, row_html = row_match.groups()
         lm = link_pat.search(row_html)
         if not lm:
             continue
-        rel_url, category, tourney, slug, mid = lm.groups()
+        rel_url, category, tourney, _slug, mid = lm.groups()
         if mid in seen_ids:
             continue
         hm = home_pat.search(row_html)
@@ -84,18 +112,16 @@ def parse_match_rows(html, feed_key):
 
         odds = [float(x) for x in odd_pat.findall(row_html)]
         odds_max = [float(x) for x in odd_max_pat.findall(row_html)]
-        home_price = odds[0] if len(odds) >= 2 else None
-        away_price = odds[1] if len(odds) >= 2 else None
+        home_avg = odds[0] if len(odds) >= 2 else None
+        away_avg = odds[1] if len(odds) >= 2 else None
         home_max = odds_max[0] if len(odds_max) >= 2 else None
         away_max = odds_max[1] if len(odds_max) >= 2 else None
 
-        if home_price is not None and away_price is not None:
-            if home_price <= 1.01 or away_price <= 1.01:
-                home_price, away_price = None, None
-            else:
-                ovr = (1.0 / home_price) + (1.0 / away_price)
-                if not (0.98 <= ovr <= 1.25):
-                    home_price, away_price = None, None
+        if not valid_pair(home_avg, away_avg):
+            home_avg, away_avg = None, None
+        if not valid_pair(home_max, away_max, min_ovr=0.90, max_ovr=1.25):
+            # Market-max across books can legitimately have overround slightly < 1.0 (arb)
+            home_max, away_max = None, None
 
         commence_iso = now_iso
         dtm = dt_pat.search(attrs)
@@ -115,8 +141,8 @@ def parse_match_rows(html, feed_key):
             "commence_time": commence_iso,
             "home_player": home_p,
             "away_player": away_p,
-            "home_price": home_price,
-            "away_price": away_price,
+            "home_avg": home_avg,
+            "away_avg": away_avg,
             "home_max": home_max,
             "away_max": away_max,
             "url": f"https://www.betexplorer.com{rel_url}",
@@ -125,37 +151,142 @@ def parse_match_rows(html, feed_key):
     return matches
 
 
-def run(feeds=None, write_db=False, sleep_s=0.8):
-    target_feeds = feeds or list(FEEDS.keys())
+def build_existing_index(db, days_back=2, days_fwd=5):
+    """Build (date_str, sorted(surname_a, surname_b)) -> (api_event_id, home_surname) lookup."""
+    now = datetime.now(timezone.utc)
+    lo = (now - timedelta(days=days_back)).isoformat()
+    hi = (now + timedelta(days=days_fwd)).isoformat()
+    res = (
+        db.table("match_registry")
+        .select("api_event_id, commence_time, home_player, away_player")
+        .gte("commence_time", lo)
+        .lte("commence_time", hi)
+        .execute()
+    )
+    lut = {}
+    for row in (res.data or []):
+        eid = str(row.get("api_event_id") or "")
+        ct = str(row.get("commence_time") or "")[:10]
+        hs = norm_surname_key(row.get("home_player") or "")
+        as_ = norm_surname_key(row.get("away_player") or "")
+        if not (eid and ct and hs and as_):
+            continue
+        pair = tuple(sorted([hs, as_]))
+        # Prefer existing non-bx (The Odds API) event_id when both exist
+        prev = lut.get((ct, pair))
+        if prev is None or (prev[0].startswith("bx_") and not eid.startswith("bx_")):
+            lut[(ct, pair)] = (eid, hs)
+    return lut
+
+
+def resolve_match_id(row, lut):
+    """Reuse existing match_registry api_event_id when same match exists (±1d), returning (id, swapped)."""
+    hs_bx = norm_surname_key(row["home_player"])
+    as_bx = norm_surname_key(row["away_player"])
+    if not (hs_bx and as_bx):
+        return row["match_id"], False
+    # Skip doubles pair collision heuristics (slashes indicate doubles)
+    if "/" in row["home_player"] or "/" in row["away_player"]:
+        return row["match_id"], False
+
+    pair = tuple(sorted([hs_bx, as_bx]))
+    base_d = datetime.fromisoformat(row["commence_time"].replace("Z", "+00:00")).date()
+    for off in (0, -1, 1):
+        dk = (base_d + timedelta(days=off)).isoformat()
+        hit = lut.get((dk, pair))
+        if hit is not None:
+            eid, hs_db = hit
+            swapped = (hs_bx != hs_db) and (as_bx == hs_db)
+            return eid, swapped
+    return row["match_id"], False
+
+
+def load_recent_bx_quotes(db, match_ids):
+    """Fetch latest betexplorer_avg/max snapshot per match to skip unchanged duplicate inserts."""
+    if not match_ids:
+        return {}
+    latest = {}
+    chunk = 100
+    for i in range(0, len(match_ids), chunk):
+        sub = match_ids[i:i + chunk]
+        res = (
+            db.table("odds_snapshots")
+            .select("match_id, bookmaker, home_price, away_price, scraped_at")
+            .in_("match_id", sub)
+            .in_("bookmaker", ["betexplorer_avg", "betexplorer_max"])
+            .order("scraped_at", desc=True)
+            .execute()
+        )
+        for r in (res.data or []):
+            key = (r["match_id"], r["bookmaker"])
+            if key not in latest:
+                latest[key] = (r["home_price"], r["away_price"], r["scraped_at"])
+    return latest
+
+
+def should_insert_quote(latest_map, match_id, bk, hp, ap, now_dt, min_refresh_h=4.0):
+    prev = latest_map.get((match_id, bk))
+    if prev is None:
+        return True
+    p_hp, p_ap, p_ts = prev
+    if p_hp is None or p_ap is None:
+        return True
+    if abs(float(hp) - float(p_hp)) >= 0.01 or abs(float(ap) - float(p_ap)) >= 0.01:
+        return True
+    try:
+        prev_dt = datetime.fromisoformat(str(p_ts).replace("Z", "+00:00"))
+        if (now_dt - prev_dt).total_seconds() >= min_refresh_h * 3600.0:
+            return True
+    except Exception:
+        return True
+    return False
+
+
+def run(days_ahead=3, write_db=False, sleep_s=2.0):
+    now_dt = datetime.now(timezone.utc)
+    today = now_dt.date()
     all_rows = []
 
-    for fk in target_feeds:
-        url = FEEDS[fk]
+    # Day 0..days_ahead using BetExplorer's verified ?year=YYYY&month=MM&day=DD endpoint
+    for off in range(0, days_ahead + 1):
+        d = today + timedelta(days=off)
+        url = (
+            "https://www.betexplorer.com/next/tennis/"
+            f"?year={d.year}&month={d.month:02d}&day={d.day:02d}"
+        )
+        feed_key = f"betexplorer_next_{d.isoformat()}"
         try:
             html = fetch_html(url)
-            parsed = parse_match_rows(html, fk)
-            n_odds = sum(1 for r in parsed if r["home_price"] is not None)
-            logger.info(f"[{fk}] HTTP 200 | bytes={len(html):,} | parsed={len(parsed):,} matches ({n_odds:,} with H2H odds)")
+            parsed = parse_match_rows(html, feed_key)
+            n_avg = sum(1 for r in parsed if r["home_avg"] is not None)
+            n_max = sum(1 for r in parsed if r["home_max"] is not None)
+            logger.info(
+                f"[{feed_key}] HTTP 200 | parsed={len(parsed):,} matches "
+                f"(avg={n_avg:,}, max={n_max:,})"
+            )
             all_rows.extend(parsed)
         except Exception as e:
-            logger.warning(f"[{fk}] Failed: {e}")
+            logger.warning(f"[{feed_key}] Failed: {e}")
         time.sleep(sleep_s)
 
-    # Deduplicate across feeds
+    # Deduplicate across days by bx match_id (keep row with odds)
     uniq = {}
     for r in all_rows:
         prev = uniq.get(r["match_id"])
-        if prev is None or (prev["home_price"] is None and r["home_price"] is not None):
+        if prev is None or (prev["home_avg"] is None and r["home_avg"] is not None):
             uniq[r["match_id"]] = r
     rows = list(uniq.values())
-    n_with_odds = sum(1 for r in rows if r["home_price"] is not None)
-    logger.info(f"Total unique BetExplorer matches: {len(rows):,} ({n_with_odds:,} with valid H2H odds)")
+    n_avg = sum(1 for r in rows if r["home_avg"] is not None)
+    n_max = sum(1 for r in rows if r["home_max"] is not None)
+    logger.info(f"Total unique BetExplorer matches (+0..+{days_ahead}d): {len(rows):,} (avg={n_avg:,}, max={n_max:,})")
 
     if not write_db:
-        for r in rows[:5]:
+        with_odds = [r for r in rows if r["home_avg"] is not None]
+        for r in with_odds[:6]:
             logger.info(
-                f"  SAMPLE | {r['sport_key']} | {r['tournament']} | "
-                f"{r['home_player']} vs {r['away_player']} | odds=({r['home_price']}, {r['away_price']})"
+                f"  SAMPLE | {r['sport_key']} | {r['commence_time'][:16]} | "
+                f"{r['home_player']} vs {r['away_player']} | "
+                f"avg=({r['home_avg']}, {r['away_avg']}) max=({r['home_max']}, {r['away_max']})"
             )
         return rows
 
@@ -167,45 +298,78 @@ def run(feeds=None, write_db=False, sleep_s=0.8):
 
     from supabase import create_client
     db = create_client(supabase_url, supabase_key)
-    now_iso = datetime.now(timezone.utc).isoformat()
-    reg_batch = []
-    odds_batch = []
+    existing_lut = build_existing_index(db)
+    logger.info(f"Loaded {len(existing_lut):,} existing match_registry entries for cross-source dedup.")
 
+    resolved = []
+    n_dedup = 0
     for r in rows:
-        reg_batch.append({
-            "api_event_id": r["match_id"],
-            "sport_key": r["sport_key"],
-            "commence_time": now_iso,
-            "home_player": r["home_player"],
-            "away_player": r["away_player"],
-        })
-        if r["home_price"] is not None and r["away_price"] is not None:
+        target_id, swapped = resolve_match_id(r, existing_lut)
+        if target_id != r["match_id"]:
+            n_dedup += 1
+        resolved.append((r, target_id, swapped))
+    logger.info(f"Cross-source matched {n_dedup:,} BetExplorer rows to existing match_registry IDs.")
+
+    # Upsert only NEW (non-deduplicated) bx_* matches into match_registry
+    new_reg = {}
+    for r, target_id, _swapped in resolved:
+        if target_id == r["match_id"]:
+            new_reg[target_id] = {
+                "api_event_id": target_id,
+                "sport_key": r["sport_key"],
+                "commence_time": r["commence_time"],
+                "home_player": r["home_player"],
+                "away_player": r["away_player"],
+            }
+    if new_reg:
+        reg_list = list(new_reg.values())
+        for i in range(0, len(reg_list), 200):
+            db.table("match_registry").upsert(reg_list[i:i + 200], on_conflict="api_event_id").execute()
+
+    # Load latest quotes for change-aware throttling
+    target_ids = sorted({tid for _r, tid, _s in resolved})
+    latest_map = load_recent_bx_quotes(db, target_ids)
+
+    odds_batch = []
+    for r, target_id, swapped in resolved:
+        for bk, h_val, a_val in (
+            ("betexplorer_avg", r["home_avg"], r["away_avg"]),
+            ("betexplorer_max", r["home_max"], r["away_max"]),
+        ):
+            if h_val is None or a_val is None:
+                continue
+            hp, ap = (a_val, h_val) if swapped else (h_val, a_val)
+            if not should_insert_quote(latest_map, target_id, bk, hp, ap, now_dt):
+                continue
             odds_batch.append({
-                "match_id": r["match_id"],
+                "match_id": target_id,
                 "scraped_at": r["scraped_at"],
-                "bookmaker": "betexplorer_avg",
+                "bookmaker": bk,
                 "market_type": "h2h",
-                "home_price": r["home_price"],
-                "away_price": r["away_price"],
+                "home_price": hp,
+                "away_price": ap,
                 "home_liquidity": None,
                 "away_liquidity": None,
                 "last_update": r["scraped_at"],
             })
 
-    if reg_batch:
-        db.table("match_registry").upsert(reg_batch, on_conflict="api_event_id").execute()
     if odds_batch:
-        db.table("odds_snapshots").insert(odds_batch).execute()
-    logger.info(f"Wrote {len(reg_batch):,} matches and {len(odds_batch):,} H2H snapshots to Supabase.")
+        for i in range(0, len(odds_batch), 250):
+            db.table("odds_snapshots").insert(odds_batch[i:i + 250]).execute()
+
+    logger.info(
+        f"Supabase write complete: upserted {len(new_reg):,} new match_registry rows, "
+        f"inserted {len(odds_batch):,} new/changed H2H snapshots (avg+max)."
+    )
     return rows
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--days-ahead", type=int, default=3, help="Days ahead to scan (0..N)")
     parser.add_argument("--write-db", action="store_true", help="Write parsed matches/odds to Supabase")
-    parser.add_argument("--feeds", nargs="+", choices=list(FEEDS.keys()), default=None)
     args = parser.parse_args()
-    run(feeds=args.feeds, write_db=args.write_db)
+    run(days_ahead=args.days_ahead, write_db=args.write_db)
 
 
 if __name__ == "__main__":
