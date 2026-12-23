@@ -91,6 +91,9 @@ class TennisAlphaScraper:
         snapshots = []
         now = datetime.now(timezone.utc).isoformat()
         
+        home_name = (match.get('home_team') or '').strip().lower()
+        away_name = (match.get('away_team') or '').strip().lower()
+
         for bookmaker in match.get('bookmakers', []):
             snapshot = {
                 'match_id': match['id'],
@@ -99,21 +102,45 @@ class TennisAlphaScraper:
                 'market_type': 'h2h',
                 'last_update': bookmaker['last_update']
             }
-            
+            valid_h2h = False
+
             for market in bookmaker.get('markets', []):
                 if market['key'] == 'h2h':
-                    outcomes = market['outcomes']
-                    # Assuming outcomes[0] is home, outcomes[1] is away based on typical API structure
-                    # We should be safe if we rely on the match_registry names later
-                    snapshot['home_price'] = outcomes[0]['price'] if len(outcomes) > 0 else None
-                    snapshot['away_price'] = outcomes[1]['price'] if len(outcomes) > 1 else None
-                    
-                    # Capture liquidity (bet_limit) from exchanges like Betfair
-                    snapshot['home_liquidity'] = outcomes[0].get('bet_limit') if len(outcomes) > 0 else None
-                    snapshot['away_liquidity'] = outcomes[1].get('bet_limit') if len(outcomes) > 1 else None
-            
-            snapshots.append(snapshot)
-            
+                    outcomes = market.get('outcomes', [])
+                    by_name = {
+                        (o.get('name') or '').strip().lower(): o
+                        for o in outcomes
+                    }
+                    h_out = by_name.get(home_name)
+                    a_out = by_name.get(away_name)
+                    if not (h_out and a_out):
+                        logger.warning(
+                            f"Skipping {bookmaker['key']} for {match_id}: outcome names "
+                            f"{list(by_name.keys())} do not match ({home_name!r}, {away_name!r})"
+                        )
+                        continue
+
+                    hp = h_out.get('price')
+                    ap = a_out.get('price')
+                    if hp is None or ap is None or hp <= 1.01 or ap <= 1.01:
+                        continue
+                    overround = (1.0 / hp) + (1.0 / ap)
+                    if not (0.98 <= overround <= 1.20):
+                        logger.warning(
+                            f"Skipping bogus quote from {bookmaker['key']} for {match_id}: "
+                            f"hp={hp}, ap={ap}, overround={overround:.3f}"
+                        )
+                        continue
+
+                    snapshot['home_price'] = hp
+                    snapshot['away_price'] = ap
+                    snapshot['home_liquidity'] = h_out.get('bet_limit')
+                    snapshot['away_liquidity'] = a_out.get('bet_limit')
+                    valid_h2h = True
+
+            if valid_h2h:
+                snapshots.append(snapshot)
+
         if snapshots:
             # Insert into Supabase
             self.db.table('odds_snapshots').insert(snapshots).execute()
