@@ -82,7 +82,7 @@ class TennisAlphaScraper:
           - spreads:{pt}:  home_price = home_team (at handicap pt), away_price = away_team (at -pt)
           - totals:{pt}:   home_price = Over, away_price = Under
         """
-        markets_cfg = os.getenv('ODDS_MARKETS', 'h2h,spreads,totals')
+        markets_cfg = os.getenv('ODDS_MARKETS', 'h2h')
         url = f"{self.base_url}/{sport_key}/odds"
         params = {
             'eventIds': match_id, # Target specific match to save bandwidth
