@@ -98,9 +98,16 @@ def fetch_tabs(raw_mid, referer_url):
 
 
 def fetch_tab_odds(raw_mid, tab, token, referer_url):
-    url = f"{AJAX_BASE}/match-content.php?e={raw_mid}&b={tab}&v={token}&s=0"
+    url = f"https://www.betexplorer.com/match-odds/{raw_mid}/0/{tab}/odds/?lang=en"
     extra = {"Referer": referer_url, "X-Requested-With": "XMLHttpRequest"}
-    return parse_derivative_rows(fetch_html(url, extra_headers=extra), tab)
+    body = fetch_html(url, extra_headers=extra)
+    try:
+        html = json.loads(body).get("odds", "")
+    except Exception:
+        html = body
+    parsed = parse_derivative_rows(html, tab)
+    logger.info(f"[{raw_mid}:{tab}] fetched len={len(html):,} -> parsed={len(parsed):,} lines")
+    return parsed
 
 
 def load_recent_deriv_map(db, match_ids):
