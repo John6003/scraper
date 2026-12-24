@@ -43,16 +43,36 @@ HDR = {
 }
 
 
-def fetch_html(url, timeout=15, max_retries=3):
+def fetch_html(url, timeout=15, max_retries=4, extra_headers=None, base_backoff=4.0):
+    """Fetch URL with retry/backoff safeguard for HTTP 429/5xx and transient network errors."""
+    import random
     import urllib.error
-    req = urllib.request.Request(url, headers=HDR)
+
+    headers = dict(HDR)
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
     for attempt in range(max_retries):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
-                time.sleep(3.0 * (attempt + 1))
+                retry_after = e.headers.get("Retry-After") if e.headers else None
+                try:
+                    wait_s = float(retry_after) if retry_after else base_backoff * (2 ** attempt)
+                except ValueError:
+                    wait_s = base_backoff * (2 ** attempt)
+                wait_s = min(wait_s + random.uniform(0.5, 2.0), 60.0)
+                logger.warning(f"HTTP {e.code} on {url} (attempt {attempt + 1}/{max_retries}) — retrying in {wait_s:.1f}s")
+                time.sleep(wait_s)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            if attempt < max_retries - 1:
+                wait_s = min(base_backoff * (2 ** attempt) + random.uniform(0.5, 2.0), 60.0)
+                logger.warning(f"Network error on {url}: {e} (attempt {attempt + 1}/{max_retries}) — retrying in {wait_s:.1f}s")
+                time.sleep(wait_s)
                 continue
             raise
 

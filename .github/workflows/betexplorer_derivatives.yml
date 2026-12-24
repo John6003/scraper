@@ -1,0 +1,32 @@
+name: BetExplorer Derivatives Poller
+
+on:
+  schedule:
+    # Runs every 30 minutes with gentle pacing (0 Odds API credits used)
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+jobs:
+  scrape-betexplorer-derivatives:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Install Dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Run BetExplorer Derivatives Poller
+      env:
+        SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+        SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+      run: |
+        python src/data/betexplorer_derivatives.py --max-matches 20 --sleep-s 10 --write-db
