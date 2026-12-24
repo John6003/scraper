@@ -94,7 +94,11 @@ def parse_derivative_rows(html, tab_type):
 def fetch_tabs(raw_mid, referer_url):
     url = f"{AJAX_BASE}/betting-type-tabs.php?e={raw_mid}"
     extra = {"Referer": referer_url, "X-Requested-With": "XMLHttpRequest"}
-    return parse_enabled_tabs(fetch_html(url, extra_headers=extra))
+    body = fetch_html(url, extra_headers=extra)
+    enabled = parse_enabled_tabs(body)
+    if not enabled:
+        logger.info(f"[{raw_mid}] tabs empty (len={len(body)}): {body[:160]!r}")
+    return enabled
 
 
 def fetch_tab_odds(raw_mid, tab, token, referer_url):
