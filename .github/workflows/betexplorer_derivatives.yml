@@ -28,5 +28,6 @@ jobs:
       env:
         SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
         SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        BX_PROXY_URL: ${{ secrets.BX_PROXY_URL }}
       run: |
         python src/data/betexplorer_derivatives.py --max-matches 20 --sleep-s 10 --write-db

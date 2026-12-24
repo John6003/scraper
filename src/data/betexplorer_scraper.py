@@ -51,10 +51,16 @@ def fetch_html(url, timeout=15, max_retries=4, extra_headers=None, base_backoff=
     headers = dict(HDR)
     if extra_headers:
         headers.update(extra_headers)
+    proxy_url = os.getenv("BX_PROXY_URL", "").strip()
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+        if proxy_url
+        else urllib.request.build_opener()
+    )
     req = urllib.request.Request(url, headers=headers)
     for attempt in range(max_retries):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 return resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
