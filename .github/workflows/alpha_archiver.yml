@@ -9,7 +9,9 @@ on:
 jobs:
   archive-db:
     runs-on: ubuntu-latest
-    
+    permissions:
+      contents: write
+
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v4
@@ -26,8 +28,8 @@ jobs:
 
     - name: Run Archiver
       env:
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
         SUPABASE_PG_URL: ${{ secrets.SUPABASE_PG_URL }}
       run: |
         python src/data/db_archiver.py > archiver.log 2>&1 || (cat archiver.log && exit 1)
