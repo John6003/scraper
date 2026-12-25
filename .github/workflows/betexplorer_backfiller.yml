@@ -2,8 +2,8 @@ name: BetExplorer Closing Odds Backfiller
 
 on:
   schedule:
-    # Runs once daily at 02:30 UTC (0 Odds API credits used)
-    - cron: '30 2 * * *'
+    # Runs every 6 hours (0 Odds API credits used)
+    - cron: '0 */6 * * *'
   workflow_dispatch:
 
 jobs:
