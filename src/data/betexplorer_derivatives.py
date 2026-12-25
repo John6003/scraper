@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """
-Zero-credit BetExplorer derivative odds scraper (O/U Totals & Asian Handicaps).
+Zero-credit BetExplorer per-bookmaker odds scraper (H2H + O/U Totals + AH Spreads).
 
-Uses BetExplorer's internal AJAX endpoints with gentle pacing (~10s sleep) and
-full retry/backoff safeguards (HTTP 429, Retry-After, 5xx, network errors):
-  - /gres/ajax/betting-type-tabs.php?e=<match_id>
-  - /match-ajax/odds/ or /gres/ajax/match-content.php (tab-driven)
+Skips `betting-type-tabs.php` (which geo-filters tabs on US runners) and calls
+BetExplorer's direct JSON endpoint with gentle pacing and full retry/backoff
+safeguards (HTTP 429, Retry-After, 5xx, network errors):
+  https://www.betexplorer.com/match-odds/{raw_mid}/0/{tab}/odds/?lang=en
 
-Writes strictly into the SAME isolated `betexplorer_odds_snapshots` table
-(`BX_ODDS_TABLE`) using the exact same `market_type` format as `gh_scraper.py`:
+Saves EVERY individual bookmaker row (e.g. `1xbet`, `888sport`, `betinasia`,
+`bets.io`, `betsson`, `bwin`, `cloudbet`, `megapari`, `rainbet`, `unibet`,
+`william_hill`) into the isolated `betexplorer_odds_snapshots` table (`BX_ODDS_TABLE`)
+using the exact same `market_type` format as `gh_scraper.py`:
+  - h2h             (home_price = Home, away_price = Away)
   - totals:<line>   (home_price = Over, away_price = Under)
   - spreads:<line>  (home_price = Home at handicap, away_price = Away at -handicap)
 
 Mirrors `gh_scraper.py` / `betexplorer_scraper.py` Alpha-Zone timing:
-  - New match (no derivative snapshot yet) -> capture opening immediately
+  - New match (no snapshot yet)            -> capture opening immediately
   - 2–12h before start                     -> re-poll every ~5 hours
   - 0–2h before start                      -> re-poll every ~30 minutes
   - >12h (already opened) or <0h (started) -> skip
@@ -25,6 +28,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
+from html import unescape
 
 from betexplorer_scraper import (
     BX_MATCH_TABLE,
@@ -38,70 +42,61 @@ from betexplorer_scraper import (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-AJAX_BASE = "https://www.betexplorer.com/gres/ajax"
+# Market tabs to fetch directly from /match-odds/{raw_mid}/0/{tab}/odds/?lang=en
+DEFAULT_TABS = ("ha", "ou", "ah")
 
 
-def parse_enabled_tabs(tabs_json_str):
-    """Return dict of enabled derivative tabs: {'ou': token, 'ah': token}."""
-    enabled = {}
-    try:
-        data = json.loads(tabs_json_str)
-        html = data.get("tabs", "")
-    except Exception:
-        html = tabs_json_str or ""
-
-    pat = re.compile(
-        r"match_change_tab\(\s*'([^']+)'\s*,\s*'(ou|ah)'\s*,\s*'([^']+)'",
-        re.I,
-    )
-    for _mid, tab, token in pat.findall(html):
-        enabled[tab.lower()] = token
-    return enabled
+def normalize_bookmaker_name(raw_name):
+    """Normalize bookmaker display name (e.g. '1xBet' -> '1xbet', 'William Hill' -> 'william_hill')."""
+    s = unescape(str(raw_name or "")).strip().lower()
+    s = re.sub(r"[^a-z0-9.]+", "_", s).strip("_")
+    return s or "unknown"
 
 
-def parse_derivative_rows(html, tab_type):
-    """Parse average/max lines from BetExplorer O/U or AH odds table HTML.
+def parse_bookmaker_rows(html, tab_type):
+    """Parse individual bookmaker odds rows from BetExplorer /match-odds/ HTML.
 
-    Returns list of (market_type, bk_label, home_price, away_price).
+    Returns list of (market_type, bookmaker_slug, home_price, away_price).
     """
     out = []
-    # Match each market block header (e.g. data-line="21.5" or table row with handicap/total)
+    name_pat = re.compile(r'in-bookmaker-logo-link--primary[^>]*>(?:<[^>]+>)*([^<]+)</a>', re.I)
     odd_pat = re.compile(r'data-odd="([0-9]+(?:\.[0-9]+)?)"')
-    line_pat = re.compile(r'(?:data-handicap|data-total|table-main__doubleparameter)[^>]*>?\s*([+-]?\d+(?:\.\d+)?)', re.I)
+    line_pat = re.compile(
+        r'(?:data-handicap|data-total|table-main__doubleparameter)[^>]*>?\s*([+-]?\d+(?:\.\d+)?)',
+        re.I,
+    )
 
     for row in re.findall(r"<tr[^>]*>.*?</tr>", html, re.S | re.I):
-        lm = line_pat.search(row)
-        if not lm:
+        if "data-odd" not in row:
             continue
-        try:
-            line = float(lm.group(1))
-        except ValueError:
+        nm = name_pat.search(row)
+        if not nm:
             continue
+        bk = normalize_bookmaker_name(nm.group(1))
         odds = [float(x) for x in odd_pat.findall(row)]
         if len(odds) < 2:
             continue
         hp, ap = odds[0], odds[1]
         if not valid_pair(hp, ap, min_ovr=0.95, max_ovr=1.30):
             continue
-        if tab_type == "ou":
-            mtype = f"totals:{line:g}"
+
+        if tab_type == "ha":
+            mtype = "h2h"
         else:
-            mtype = f"spreads:{line:+g}"
-        out.append((mtype, "betexplorer_avg", hp, ap))
+            lm = line_pat.search(row)
+            if not lm:
+                continue
+            try:
+                line = float(lm.group(1))
+            except ValueError:
+                continue
+            mtype = f"totals:{line:g}" if tab_type == "ou" else f"spreads:{line:+g}"
+
+        out.append((mtype, bk, hp, ap))
     return out
 
 
-def fetch_tabs(raw_mid, referer_url):
-    url = f"{AJAX_BASE}/betting-type-tabs.php?e={raw_mid}"
-    extra = {"Referer": referer_url, "X-Requested-With": "XMLHttpRequest"}
-    body = fetch_html(url, extra_headers=extra)
-    enabled = parse_enabled_tabs(body)
-    if not enabled:
-        logger.info(f"[{raw_mid}] tabs empty (len={len(body)}): {body[:160]!r}")
-    return enabled
-
-
-def fetch_tab_odds(raw_mid, tab, token, referer_url):
+def fetch_tab_odds(raw_mid, tab, referer_url):
     url = f"https://www.betexplorer.com/match-odds/{raw_mid}/0/{tab}/odds/?lang=en"
     extra = {"Referer": referer_url, "X-Requested-With": "XMLHttpRequest"}
     body = fetch_html(url, extra_headers=extra)
@@ -109,13 +104,13 @@ def fetch_tab_odds(raw_mid, tab, token, referer_url):
         html = json.loads(body).get("odds", "")
     except Exception:
         html = body
-    parsed = parse_derivative_rows(html, tab)
-    logger.info(f"[{raw_mid}:{tab}] fetched len={len(html):,} -> parsed={len(parsed):,} lines")
+    parsed = parse_bookmaker_rows(html, tab)
+    logger.info(f"[{raw_mid}:{tab}] fetched len={len(html):,} -> parsed={len(parsed):,} bookmaker rows")
     return parsed
 
 
-def load_recent_deriv_map(db, match_ids):
-    """Fetch latest derivative snapshot per (match_id, bookmaker) for Alpha-Zone throttling."""
+def load_recent_snapshot_map(db, match_ids):
+    """Fetch latest snapshot per (match_id, bookmaker) for Alpha-Zone throttling."""
     latest = {}
     if not match_ids:
         return latest
@@ -126,7 +121,6 @@ def load_recent_deriv_map(db, match_ids):
             db.table(BX_ODDS_TABLE)
             .select("match_id, bookmaker, market_type, home_price, away_price, scraped_at")
             .in_("match_id", sub)
-            .neq("market_type", "h2h")
             .order("scraped_at", desc=True)
             .execute()
         )
@@ -137,7 +131,7 @@ def load_recent_deriv_map(db, match_ids):
     return latest
 
 
-def run(max_matches=20, sleep_s=10.0, write_db=False):
+def run(max_matches=20, sleep_s=10.0, write_db=False, tabs=DEFAULT_TABS):
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.isoformat()
 
@@ -146,15 +140,16 @@ def run(max_matches=20, sleep_s=10.0, write_db=False):
     logger.info(f"Found {len(rows):,} upcoming BetExplorer matches today.")
 
     if not write_db:
-        sample = rows[:max(1, min(max_matches, 3))]
+        sample = rows[:max(1, min(max_matches, 2))]
         for r in sample:
             raw_mid = r["match_id"].replace("bx_", "", 1)
-            time.sleep(sleep_s)
-            try:
-                tabs = fetch_tabs(raw_mid, r["url"])
-                logger.info(f"  DRY-RUN | {r['match_id']} | {r['home_player']} vs {r['away_player']} | tabs={list(tabs.keys())}")
-            except Exception as e:
-                logger.warning(f"  DRY-RUN | {r['match_id']} failed: {e}")
+            for tab in tabs:
+                time.sleep(sleep_s)
+                try:
+                    parsed = fetch_tab_odds(raw_mid, tab, r["url"])
+                    logger.info(f"  DRY-RUN | {r['match_id']}:{tab} | rows={len(parsed)} | sample={parsed[:3]}")
+                except Exception as e:
+                    logger.warning(f"  DRY-RUN | {r['match_id']}:{tab} failed: {e}")
         return
 
     supabase_url = os.getenv("SUPABASE_URL")
@@ -167,30 +162,30 @@ def run(max_matches=20, sleep_s=10.0, write_db=False):
     db = create_client(supabase_url, supabase_key)
 
     target_ids = [r["match_id"] for r in rows]
-    latest_map = load_recent_deriv_map(db, target_ids)
+    latest_map = load_recent_snapshot_map(db, target_ids)
 
-    due = [
-        r for r in rows
-        if should_poll_alpha_zone(latest_map, r["match_id"], "betexplorer_avg", r["commence_time"], now_dt)
-    ][:max_matches]
-    logger.info(f"Alpha-Zone due for derivatives: {len(due):,} (capped at {max_matches}).")
+    due = []
+    for r in rows:
+        # Check whether this match has any prior snapshot across any bookmaker
+        has_recent = any(
+            not should_poll_alpha_zone(latest_map, m_id, bk, r["commence_time"], now_dt)
+            for (m_id, bk) in latest_map
+            if m_id == r["match_id"]
+        )
+        if not has_recent:
+            due.append(r)
+        if len(due) >= max_matches:
+            break
+
+    logger.info(f"Alpha-Zone due for per-bookmaker odds: {len(due):,} (capped at {max_matches}).")
 
     odds_batch = []
     for r in due:
         raw_mid = r["match_id"].replace("bx_", "", 1)
-        time.sleep(sleep_s)
-        try:
-            tabs = fetch_tabs(raw_mid, r["url"])
-        except Exception as e:
-            logger.warning(f"[{r['match_id']}] tab check failed: {e}")
-            continue
-        if not tabs:
-            continue
-
-        for tab, token in tabs.items():
+        for tab in tabs:
             time.sleep(sleep_s)
             try:
-                parsed = fetch_tab_odds(raw_mid, tab, token, r["url"])
+                parsed = fetch_tab_odds(raw_mid, tab, r["url"])
             except Exception as e:
                 logger.warning(f"[{r['match_id']}:{tab}] fetch failed: {e}")
                 continue
@@ -208,7 +203,6 @@ def run(max_matches=20, sleep_s=10.0, write_db=False):
                 })
 
     if odds_batch:
-        # Ensure parent match rows exist in BX_MATCH_TABLE
         reg_map = {
             r["match_id"]: {
                 "api_event_id": r["match_id"],
@@ -226,14 +220,14 @@ def run(max_matches=20, sleep_s=10.0, write_db=False):
         for i in range(0, len(odds_batch), 250):
             db.table(BX_ODDS_TABLE).insert(odds_batch[i:i + 250]).execute()
 
-    logger.info(f"Derivatives run complete: inserted {len(odds_batch):,} snapshots into {BX_ODDS_TABLE}.")
+    logger.info(f"Per-bookmaker run complete: inserted {len(odds_batch):,} snapshots into {BX_ODDS_TABLE}.")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--max-matches", type=int, default=20, help="Max matches to inspect per run")
     parser.add_argument("--sleep-s", type=float, default=10.0, help="Delay between requests (seconds)")
-    parser.add_argument("--write-db", action="store_true", help="Write derivative snapshots to Supabase")
+    parser.add_argument("--write-db", action="store_true", help="Write per-bookmaker snapshots to Supabase")
     args = parser.parse_args()
     run(max_matches=args.max_matches, sleep_s=args.sleep_s, write_db=args.write_db)
 
