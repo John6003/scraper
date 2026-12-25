@@ -239,9 +239,22 @@ class TennisAlphaScraper:
                 
                 if hours_until_start < 0:
                     continue # Match already started or finished, skip odds polling
-                    
+
+                elif hours_until_start <= 0.12:
+                    # T-minus 0-7 Minutes: Final Closing Line Snapshot (1 extra call per match)
+                    last_snapshot = self.db.table('odds_snapshots').select('scraped_at').eq('match_id', event['id']).order('scraped_at', desc=True).limit(1).execute()
+                    should_poll = True
+                    if last_snapshot.data:
+                        last_scraped = datetime.fromisoformat(last_snapshot.data[0]['scraped_at'].replace('Z', '+00:00'))
+                        if (now - last_scraped).total_seconds() < 300: # ~5 mins buffer
+                            should_poll = False
+
+                    if should_poll:
+                        logger.info(f"Final Closing Window (T-{hours_until_start * 60:.1f}m): Fetching Closing Line for {event['id']}")
+                        self.process_odds_data(sport_key, event['id'])
+
                 elif hours_until_start <= 2:
-                    # T-minus 0-2 Hours: 30-Minute Polling (Action runs every 15, so we skip every other)
+                    # T-minus 0-2 Hours: 30-Minute Polling
                     last_snapshot = self.db.table('odds_snapshots').select('scraped_at').eq('match_id', event['id']).order('scraped_at', desc=True).limit(1).execute()
                     should_poll = True
                     if last_snapshot.data:
