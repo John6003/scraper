@@ -148,33 +148,30 @@ class LiveFlashscoreSync:
         logger.info(f"Extracted {len(matches)} global matches for offset {-days_ago}")
         return matches
 
-    def run_sync(self):
-        logger.info("Starting Live Flashscore Sync...")
-        now = datetime.now(timezone.utc)
-        
+    def sync_table(self, table_name, fs_cache, now):
+        logger.info(f"[{table_name}] Starting Live Flashscore Sync...")
         # 1. Get started orphans
-        resp = self.db.table('match_registry').select('*').lt('commence_time', now.isoformat()).is_('winner_name', 'null').execute()
+        resp = self.db.table(table_name).select('*').lt('commence_time', now.isoformat()).is_('winner_name', 'null').execute()
         orphans = resp.data
-        
+
         if not orphans:
-            logger.info("No started orphans to sync.")
+            logger.info(f"[{table_name}] No started orphans to sync.")
             return
 
-        logger.info(f"Found {len(orphans)} pending matches.")
-        
+        logger.info(f"[{table_name}] Found {len(orphans)} pending matches.")
+
         # 2. Categorize by days_ago and handle ghosts
         active_orphans = []
         days_to_fetch = set()
-        
+
         void_count = 0
         for orphan in orphans:
             commence = datetime.fromisoformat(orphan['commence_time'].replace('Z', '+00:00'))
             days_ago = (now - commence).days
-            
+
             if days_ago > 7:
-                # GHOST BUSTER LOGIC
-                logger.info(f"Voiding Ghost Match (>{days_ago} days old): {orphan['home_player']} vs {orphan['away_player']}")
-                self.db.table('match_registry').update({
+                logger.info(f"[{table_name}] Voiding Ghost Match (>{days_ago} days old): {orphan['home_player']} vs {orphan['away_player']}")
+                self.db.table(table_name).update({
                     "winner_name": "Void",
                     "loser_name": "Void",
                     "final_score_string": "Cancelled"
@@ -185,13 +182,15 @@ class LiveFlashscoreSync:
                 days_to_fetch.add(days_ago)
 
         if not active_orphans:
-            logger.info(f"Sync complete. Voided {void_count} ghost matches. No active sweeps needed.")
+            logger.info(f"[{table_name}] Sync complete. Voided {void_count} ghost matches. No active sweeps needed.")
             return
 
-        # 3. Fetch only the required days
+        # 3. Fetch only uncached required days (shared across both tables)
         fs_data = []
         for d in days_to_fetch:
-            fs_data.extend(self.fetch_flashscore_day(d))
+            if d not in fs_cache:
+                fs_cache[d] = self.fetch_flashscore_day(d)
+            fs_data.extend(fs_cache[d])
 
         # 4. Token Match and Update
         updates = 0
@@ -202,19 +201,14 @@ class LiveFlashscoreSync:
                    (self.robust_match_names(res['p1'], orphan['away_player']) and self.robust_match_names(res['p2'], orphan['home_player'])):
                     match_found = res
                     break
-            
+
             if match_found:
                 try:
-                    # Link ID immediately
-                    self.db.table('match_registry').update({
+                    self.db.table(table_name).update({
                         "flashscore_id": match_found['match_id']
                     }).eq('api_event_id', orphan['api_event_id']).execute()
 
-                    # ONLY update winner/score if match is FINISHED
-                    # Status 3 = Finished, 7 = Retired, 8 = Walkover, 9 = Walkover (Global Feed)
                     is_finished = match_found.get('status') in ['3', '7', '8', '9']
-                    
-                    # Fallback: if status is missing, check if scores are non-zero
                     if not is_finished and match_found.get('status') is None:
                         s1_val = int(match_found['s1'] or 0)
                         s2_val = int(match_found['s2'] or 0)
@@ -227,30 +221,38 @@ class LiveFlashscoreSync:
                         elif match_found['p2_won']:
                             winner, loser = match_found['p2'], match_found['p1']
                         else:
-                            # Final fallback
                             s1, s2 = int(match_found['s1']), int(match_found['s2'])
                             winner = match_found['p1'] if s1 > s2 else match_found['p2']
                             loser = match_found['p2'] if s1 > s2 else match_found['p1']
-                        
+
                         score = f"{match_found['p1']} {match_found['s1']} - {match_found['s2']} {match_found['p2']}"
-                        if match_found.get('status') == '9' or match_found.get('status') == '8':
+                        if match_found.get('status') in ('8', '9'):
                             score += " (WO)"
-                        
-                        logger.info(f"Synced Result: {orphan['home_player']} vs {orphan['away_player']} -> Winner: {winner}")
-                        
-                        self.db.table('match_registry').update({
+
+                        logger.info(f"[{table_name}] Synced Result: {orphan['home_player']} vs {orphan['away_player']} -> Winner: {winner}")
+                        self.db.table(table_name).update({
                             "winner_name": winner,
                             "loser_name": loser,
                             "final_score_string": score
                         }).eq('api_event_id', orphan['api_event_id']).execute()
                         updates += 1
                     else:
-                        logger.info(f"Linked ID (Pending): {orphan['home_player']} vs {orphan['away_player']} -> {match_found['match_id']}")
+                        logger.info(f"[{table_name}] Linked ID (Pending): {orphan['home_player']} vs {orphan['away_player']} -> {match_found['match_id']}")
 
                 except Exception as e:
-                    logger.error(f"Error updating match {orphan['api_event_id']}: {e}")
+                    logger.error(f"[{table_name}] Error updating match {orphan['api_event_id']}: {e}")
 
-        logger.info(f"Live Sync complete. Voided: {void_count} | Updated: {updates}/{len(active_orphans)}")
+        logger.info(f"[{table_name}] Live Sync complete. Voided: {void_count} | Updated: {updates}/{len(active_orphans)}")
+
+    def run_sync(self):
+        now = datetime.now(timezone.utc)
+        fs_cache = {}
+        bx_table = os.getenv("BX_MATCH_TABLE", "betexplorer_match_registry")
+        for tbl in ("match_registry", bx_table):
+            try:
+                self.sync_table(tbl, fs_cache, now)
+            except Exception as e:
+                logger.error(f"[{tbl}] Sync failed: {e}")
 
 if __name__ == "__main__":
     sync = LiveFlashscoreSync()
